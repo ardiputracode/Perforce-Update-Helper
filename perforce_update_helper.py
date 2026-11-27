@@ -13,10 +13,13 @@ Contoh:
   python perforce_update_helper.py -n                               # preview saja
   python perforce_update_helper.py -m                               # download ulang file yang terhapus di lokal
   python perforce_update_helper.py --no-force                       # matikan opsi yang di-set True di script
-  python perforce_update_helper.py -r @12345                        # sync ke changelist tertentu
+  python perforce_update_helper.py -r "@12345"                      # sync ke changelist tertentu
+                                                                    # (di PowerShell WAJIB pakai kutip;
+                                                                    #  -r 12345 juga bisa, tanpa @)
 """
 
 import argparse
+import re
 import subprocess
 import sys
 
@@ -137,7 +140,24 @@ def build_base_cmd(args):
 
 def run(cmd, check=True):
     print(f"> {' '.join(cmd)}")
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            # Jangan crash kalau output p4 memakai encoding non-lokal (mis. nama file unicode).
+            errors="replace",
+            # Cegah script menggantung menunggu input (mis. prompt trust SSL) tanpa terlihat.
+            stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        print("[ERROR] Perintah 'p4' tidak ditemukan.")
+        print("[HINT] Install Perforce CLI (Helix Core Command-Line Client) dan pastikan 'p4' ada di PATH.")
+        sys.exit(1)
+    except OSError as e:
+        print(f"[ERROR] Gagal menjalankan p4: {e}")
+        sys.exit(1)
+
     if check and result.returncode != 0:
         err = result.stderr.strip() or result.stdout.strip()
         print(f"[ERROR] {err}")
@@ -154,6 +174,38 @@ def run(cmd, check=True):
             print("[HINT] Cek P4PORT (p4 set P4PORT). Format harus host:port, bukan port saja.")
         sys.exit(result.returncode)
     return result
+
+
+def parse_missing_files(output):
+    """Ambil daftar path dari output 'p4 diff -sd' (baris berakhiran '- missing')."""
+    missing = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.lower().endswith("- missing"):
+            continue
+        spec = line[:-len("- missing")].strip()
+        if "#" in spec:
+            spec = spec.rsplit("#", 1)[0].strip()
+        if spec and spec not in missing:
+            missing.append(spec)
+    return missing
+
+
+def parse_opened_deletes(output):
+    """Ambil set path (lowercase) dari 'p4 opened' dengan aksi delete/move-delete."""
+    deleted = set()
+    for line in output.splitlines():
+        # Format: //depot/path/file#rev - <action> <change> (<type>)
+        m = re.match(r"^(.*#\d+)\s+-\s+(\S+)", line.strip())
+        if not m:
+            continue
+        spec, action = m.group(1), m.group(2).lower()
+        if "delete" not in action:
+            continue
+        spec = spec.rsplit("#", 1)[0].strip()
+        if spec:
+            deleted.add(spec.lower())
+    return deleted
 
 
 def main():
@@ -182,7 +234,20 @@ def main():
     if not args.depot:
         parser.error("Depot path wajib diisi: pakai -d //depot/path atau set DEFAULT_DEPOT_PATH di script.")
 
-    depot = args.depot.rstrip("/")
+    depot = args.depot.strip().rstrip("/")
+    # Toleransi kalau user ikut menuliskan "/..." di belakang depot path.
+    if depot.endswith("/..."):
+        depot = depot[:-4].rstrip("/")
+    if not depot:
+        parser.error("Depot path tidak valid: pakai -d //depot/path")
+
+    # Normalisasi revisi: "#head", "@12345", atau 12345 (otomatis jadi @12345).
+    rev = (args.rev or "").strip()
+    if not rev:
+        rev = "#head"
+    elif not rev.startswith(("#", "@")):
+        rev = "@" + rev
+
     base = build_base_cmd(args)
 
     print("=" * 50)
@@ -195,22 +260,37 @@ def main():
         ("preview", args.preview), ("restore-missing", args.restore_missing),
         ("force", args.force), ("quiet", args.quiet), ("edit", args.edit)] if on]
     print(f"[INFO] Opsi aktif: {', '.join(active) if active else '(tidak ada)'}")
+    print(f"[INFO] Target: {depot}/...{rev}")
 
     # Cek koneksi & login
     run(base + ["login", "-s"])
 
-    # Cek workspace/client valid sebelum sync
-    info = run(base + ["info"], check=False).stdout
-    if "client unknown" in info.lower():
+    # Cek workspace/client valid sebelum sync.
+    # Catatan: kalau client tidak dikenal, p4 biasanya menulis error ke stderr
+    # dan return code != 0, jadi stdout dan stderr harus sama-sama diperiksa.
+    info_res = run(base + ["info"], check=False)
+    info = f"{info_res.stdout}\n{info_res.stderr}"
+    if info_res.returncode != 0 or "client unknown" in info.lower():
         user = args.user
-        for line in info.splitlines():
+        for line in info_res.stdout.splitlines():
             if line.startswith("User name:") and not user:
                 user = line.split(":", 1)[1].strip()
         print("[ERROR] Workspace/client belum diisi atau tidak dikenal oleh server.")
+        if info_res.stderr.strip():
+            print(f"        Detail: {info_res.stderr.strip()}")
         print("        Isi DEFAULT_CLIENT di script, atau jalankan dengan -c NAMA_WORKSPACE.")
         print("        Workspace yang tersedia untuk user kamu (pilih yang root-nya sesuai folder lokal):")
-        clients = run(["p4"] + (["-p", args.port] if args.port else []) + ["clients", "-u", user], check=False)
-        print(clients.stdout.strip() or "        (tidak ada hasil, cek username dengan: p4 info)")
+        if user:
+            clients_cmd = ["p4"]
+            if args.port:
+                clients_cmd += ["-p", args.port]
+            clients_cmd += ["clients", "-u", user]
+            clients = run(clients_cmd, check=False)
+            print(clients.stdout.strip() or clients.stderr.strip()
+                  or "        (tidak ada hasil, cek username dengan: p4 info)")
+        else:
+            print("        (username belum diketahui; cek dengan: p4 info, "
+                  "lalu jalankan: p4 clients -u USERNAME)")
         sys.exit(1)
 
     # Tampilkan lokasi lokal tujuan
@@ -224,45 +304,104 @@ def main():
         sync_cmd.append("-n")
     if args.force:
         sync_cmd.append("-f")
-    if args.quiet:
+    if args.quiet and not args.preview:
+        # Saat preview, -q jangan dipakai supaya daftar file tetap terlihat.
         sync_cmd.append("-q")
-    sync_cmd.append(f"{depot}/...{args.rev}")
+    sync_cmd.append(f"{depot}/...{rev}")
 
     result = run(sync_cmd, check=False)
     out = result.stdout.strip()
     err = result.stderr.strip()
 
-    if result.returncode != 0 and "up-to-date" not in err:
-        print(f"[ERROR] {err}")
+    # "up-to-date" bisa muncul di stdout, jadi periksa keduanya.
+    if result.returncode != 0 and "up-to-date" not in (out + "\n" + err).lower():
+        print(f"[ERROR] {err or out}")
         sys.exit(result.returncode)
 
-    print(out or err or "[INFO] Sudah up-to-date.")
+    if args.quiet and not args.preview:
+        print("[INFO] Sync selesai (mode quiet).")
+    else:
+        print(out or err or "[INFO] Sudah up-to-date.")
 
     # Restore file yang terhapus di lokal.
     # Penyebab: kalau file dihapus manual (bukan lewat p4), server tetap mengira kamu
     # masih punya file itu, jadi "p4 sync" biasa bilang up-to-date.
+    exit_code = 0
     if args.restore_missing:
         missing_res = run(base + ["diff", "-sd", f"{depot}/..."], check=False)
-        missing = []
-        for line in missing_res.stdout.splitlines():
-            path = line.strip().split("#")[0].strip()
-            if path:
-                missing.append(path)
-        if not missing:
-            print("[INFO] Tidak ada file yang hilang di lokal.")
-        else:
-            print(f"[INFO] {len(missing)} file hilang di lokal, download ulang...")
+        missing = parse_missing_files(missing_res.stdout)
+        diff_failed = False
+        if missing_res.returncode != 0 and not missing:
+            # Sebagian versi p4 mengembalikan exit code != 0 walau tidak ada file hilang,
+            # jadi hanya anggap gagal kalau memang tidak ada data yang bisa dipakai.
+            detail = missing_res.stderr.strip() or missing_res.stdout.strip()
+            print(f"[WARN] Gagal memeriksa file yang hilang di lokal: "
+                  f"{detail or 'perintah p4 diff -sd gagal'}")
+            diff_failed = True
+            exit_code = 1
+
+        # File yang memang sengaja dihapus/dipindah lewat p4 jangan dikembalikan.
+        skipped = []
+        opened_failed = False
+        if missing:
+            opened = run(base + ["opened", f"{depot}/..."], check=False)
+            opened_output = f"{opened.stdout}\n{opened.stderr}".lower()
+            # "not opened" bukan error: artinya memang tidak ada file yang sedang dibuka.
+            opened_failed = (opened.returncode != 0
+                             and "not opened" not in opened_output
+                             and "no file" not in opened_output)
+            if opened_failed:
+                detail = opened.stderr.strip() or opened.stdout.strip()
+                print(f"[ERROR] Gagal memeriksa file yang sedang dibuka (p4 opened): {detail}")
+                print("[INFO] Restore file hilang dibatalkan agar file yang sengaja "
+                      "dihapus/dipindah tidak ikut kembali.")
+                missing = []
+                exit_code = opened.returncode
+            else:
+                deleted = parse_opened_deletes(opened.stdout)
+                skipped = [p for p in missing if p.lower() in deleted]
+                if skipped:
+                    missing = [p for p in missing if p.lower() not in deleted]
+                    print(f"[INFO] {len(skipped)} file dilewati karena sedang "
+                          "dihapus/dipindah lewat p4.")
+
+        if missing:
+            if args.preview:
+                print(f"[INFO] {len(missing)} file hilang di lokal, akan diunduh ulang (preview)...")
+            else:
+                print(f"[INFO] {len(missing)} file hilang di lokal, diunduh ulang...")
             for i in range(0, len(missing), 100):
                 batch = missing[i:i + 100]
-                cmd = base + ["sync", "-f"] + (["-n"] if args.preview else []) + batch
+                cmd = base + ["sync", "-f"]
+                if args.preview:
+                    cmd.append("-n")
+                if args.quiet and not args.preview:
+                    cmd.append("-q")
+                # Pakai revisi yang sama dengan sync utama (mis. @12345), bukan selalu head.
+                cmd += [f"{path}{rev}" for path in batch]
                 res = run(cmd, check=False)
-                print(res.stdout.strip() or res.stderr.strip())
+                if res.stdout.strip():
+                    print(res.stdout.strip())
+                if res.returncode != 0:
+                    print(f"[ERROR] {res.stderr.strip() or 'Gagal sync file yang hilang.'}")
+                    exit_code = res.returncode
+        elif not diff_failed and not opened_failed:
+            if skipped:
+                print("[INFO] Tidak ada file yang perlu diunduh ulang.")
+            else:
+                print("[INFO] Tidak ada file yang hilang di lokal.")
 
     # Checkout untuk edit (opsional)
     if args.edit and not args.preview:
         edit_result = run(base + ["edit", f"{depot}/..."], check=False)
         print(edit_result.stdout.strip() or edit_result.stderr.strip())
+        if edit_result.returncode != 0:
+            print(f"[ERROR] p4 edit gagal (exit code {edit_result.returncode}).")
+            exit_code = edit_result.returncode
 
+    if exit_code:
+        print(f"[SELESAI] Ada langkah yang gagal (exit code {exit_code}).")
+        sys.exit(exit_code)
     print("[DONE]")
 
 
